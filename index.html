@@ -1,0 +1,177 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>Aave Loop Scanner (V2)</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+</head>
+
+<body style="font-family: Arial, sans-serif; padding: 20px;">
+  <h2>Aave Loop Scanner</h2>
+  <div style="color:#555; margin-bottom:10px;">
+    Version <b>5.0</b> — DeFiLlama yields endpoints: <code>/pools</code> + <code>/poolsBorrow</code>
+  </div>
+
+  <div style="margin-bottom:10px;">
+    Chain:
+    <select id="chain">
+      <option value="Ethereum" selected>Ethereum</option>
+      <option value="Arbitrum">Arbitrum</option>
+      <option value="Optimism">Optimism</option>
+      <option value="Base">Base</option>
+      <option value="Polygon">Polygon</option>
+      <option value="Avalanche">Avalanche</option>
+    </select>
+
+    Leverage:
+    <select id="lev">
+      <option value="2">2x</option>
+      <option value="3" selected>3x</option>
+      <option value="4">4x</option>
+      <option value="5">5x</option>
+    </select>
+
+    <button onclick="run()" style="padding:10px 14px; font-size:16px; cursor:pointer; margin-left:10px;">
+      Run analysis
+    </button>
+  </div>
+
+  <pre id="out" style="
+    margin-top: 12px;
+    white-space: pre-wrap;
+    background: #f6f8fa;
+    padding: 12px;
+    border-radius: 8px;
+  "></pre>
+
+<script>
+function unwrapData(x) {
+  // Accept either: {status:"success", data:[...]} OR [...] directly
+  if (Array.isArray(x)) return x;
+  if (x && Array.isArray(x.data)) return x.data;
+  return null;
+}
+
+async function fetchJson(url) {
+  const res = await fetch(url, { cache: "no-store" });
+  const text = await res.text();
+  try { return JSON.parse(text); }
+  catch { return { __parseError: true, raw: text.slice(0, 500) }; }
+}
+
+function isAaveLike(project) {
+  if (!project || typeof project !== "string") return false;
+  const p = project.toLowerCase();
+  // catches "aave", "aave-v3", "aave v3", etc.
+  return p.includes("aave");
+}
+
+function joinKey(project, chain, symbol) {
+  return `${(project||"").toLowerCase()}||${(chain||"").toLowerCase()}||${(symbol||"").toLowerCase()}`;
+}
+
+function pct(x) {
+  return (x * 100).toFixed(2) + "%";
+}
+
+async function run() {
+  const out = document.getElementById("out");
+  const chain = document.getElementById("chain").value;
+  const L = Number(document.getElementById("lev").value);
+
+  out.textContent = "Fetching supply pools from https://yields.llama.fi/pools ...";
+
+  const supplyRaw = await fetchJson("https://yields.llama.fi/pools");
+  const supply = unwrapData(supplyRaw);
+  if (!supply) {
+    out.textContent = "Could not parse supply pools response:\n\n" + JSON.stringify(supplyRaw, null, 2);
+    return;
+  }
+
+  out.textContent = "Fetching borrow pools from https://yields.llama.fi/poolsBorrow ...";
+
+  const borrowRaw = await fetchJson("https://yields.llama.fi/poolsBorrow");
+  const borrow = unwrapData(borrowRaw);
+  if (!borrow) {
+    out.textContent = "Could not parse borrow pools response:\n\n" + JSON.stringify(borrowRaw, null, 2);
+    return;
+  }
+
+  // Filter to chain + Aave-like + required fields
+  const supplyFiltered = supply.filter(r =>
+    r &&
+    r.chain === chain &&
+    isAaveLike(r.project) &&
+    typeof r.symbol === "string" &&
+    typeof r.apyBase === "number"
+  );
+
+  const borrowFiltered = borrow.filter(r =>
+    r &&
+    r.chain === chain &&
+    isAaveLike(r.project) &&
+    typeof r.symbol === "string" &&
+    typeof r.apyBaseBorrow === "number"
+  );
+
+  // Map borrow by (project, chain, symbol)
+  const borrowMap = new Map();
+  for (const b of borrowFiltered) {
+    borrowMap.set(joinKey(b.project, b.chain, b.symbol), b);
+  }
+
+  // Join and compute net
+  const results = [];
+  for (const s of supplyFiltered) {
+    const b = borrowMap.get(joinKey(s.project, s.chain, s.symbol));
+    if (!b) continue;
+
+    const supplyApy = s.apyBase / 100;
+    const borrowApy = b.apyBaseBorrow / 100;
+    const net = supplyApy * L - borrowApy * (L - 1);
+
+    results.push({
+      project: s.project,
+      symbol: s.symbol,
+      net,
+      supplyApy,
+      borrowApy,
+      ltv: (typeof b.ltv === "number") ? b.ltv : null
+    });
+  }
+
+  results.sort((a,b)=>b.net - a.net);
+
+  // Debug block (so we never get stuck again)
+  if (!results.length) {
+    const uniqSupplyProjects = [...new Set(supplyFiltered.map(x => x.project))].slice(0, 30);
+    const uniqBorrowProjects = [...new Set(borrowFiltered.map(x => x.project))].slice(0, 30);
+
+    out.textContent =
+      `No matched Aave supply+borrow pools found.\n\n` +
+      `Chain: ${chain}\nLeverage: ${L}x\n\n` +
+      `Supply candidates (Aave-like w/ apyBase): ${supplyFiltered.length}\n` +
+      `Borrow candidates (Aave-like w/ apyBaseBorrow): ${borrowFiltered.length}\n\n` +
+      `Sample SUPPLY project labels:\n- ${uniqSupplyProjects.join("\n- ") || "(none)"}\n\n` +
+      `Sample BORROW project labels:\n- ${uniqBorrowProjects.join("\n- ") || "(none)"}\n\n` +
+      `If these labels differ (e.g. "aave-v3" vs "aave"), we can join more loosely (by chain+symbol only).`;
+    return;
+  }
+
+  const top = results.slice(0, 20);
+  const lines = [];
+  lines.push(`Aave loops | ${chain} | ${L}x leverage`);
+  lines.push(`Matched assets: ${results.length} (showing top ${top.length})`);
+  lines.push("");
+  for (const r of top) {
+    const ltvTxt = (r.ltv == null) ? "n/a" : `${Math.round(r.ltv * 100)}%`;
+    lines.push(
+      `${r.symbol.padEnd(10)} net ${pct(r.net)} | s ${pct(r.supplyApy)} | b ${pct(r.borrowApy)} | LTV ${ltvTxt} | ${r.project}`
+    );
+  }
+  out.textContent = lines.join("\n");
+}
+</script>
+
+</body>
+</html>
